@@ -8,47 +8,67 @@ disp(fullfile(root,'content','Bird_GT.mat'));
 assert(isfile(fullfile(root,'content','Bird_GT.mat')), "Bird_GT.mat not found. Check root path.");
 
 outDir = fullfile(root,'outputs','1D');
-if ~exist(outDir,'dir'), mkdir(outDir); end
+if exist(outDir,'dir')
+    % Optional: clean old 1D outputs for a fresh rerun
+    delete(fullfile(outDir,'*.csv'));
+    delete(fullfile(outDir,'*.txt'));
+    delete(fullfile(outDir,'*.pdf'));
+else
+    mkdir(outDir);
+end
 
 % Load GTs
 bird = load(fullfile(root,'content','Bird_GT.mat'));
 deer = load(fullfile(root,'content','Deer_GT.mat'));
 
-% Evaluate each set
-eval_set('Bird', bird.groundTruth, fullfile(root,'outputs','1A'), 'Bird_Edge_*.png', outDir);
-eval_set('Bird', bird.groundTruth, fullfile(root,'outputs','1B'), 'Bird_Canny_*.png', outDir);
-eval_set('Bird', bird.groundTruth, fullfile(root,'outputs','1C'), 'Bird_SE_bin_*.png', outDir);
+% Evaluate each set (Bird)
+eval_set('Bird', bird.groundTruth, fullfile(root,'outputs','1A'), 'Bird_Edge_*.png', outDir, 'Sobel');
+eval_set('Bird', bird.groundTruth, fullfile(root,'outputs','1B'), 'Bird_Canny_*.png', outDir, 'Canny');
+eval_set('Bird', bird.groundTruth, fullfile(root,'outputs','1C'), 'Bird_SE_bin_*.png', outDir, 'SE');
 
-eval_set('Deer', deer.groundTruth, fullfile(root,'outputs','1A'), 'Deer_Edge_*.png', outDir);
-eval_set('Deer', deer.groundTruth, fullfile(root,'outputs','1B'), 'Deer_Canny_*.png', outDir);
-eval_set('Deer', deer.groundTruth, fullfile(root,'outputs','1C'), 'Deer_SE_bin_*.png', outDir);
+% Evaluate each set (Deer)
+eval_set('Deer', deer.groundTruth, fullfile(root,'outputs','1A'), 'Deer_Edge_*.png', outDir, 'Sobel');
+eval_set('Deer', deer.groundTruth, fullfile(root,'outputs','1B'), 'Deer_Canny_*.png', outDir, 'Canny');
+eval_set('Deer', deer.groundTruth, fullfile(root,'outputs','1C'), 'Deer_SE_bin_*.png', outDir, 'SE');
+
+disp("Done. Check: " + outDir);
 end
 
-function eval_set(imgName, GTcell, folder, pattern, outDir)
+function eval_set(imgName, GTcell, folder, pattern, outDir, detectorName)
 files = dir(fullfile(folder, pattern));
 if isempty(files)
-    fprintf('No files found: %s/%s\n', folder, pattern);
+    fprintf('[%s-%s] No files found: %s/%s\n', imgName, detectorName, folder, pattern);
     return;
 end
 
-% Pre-extract GT boundary maps
+% Sort files by parsed threshold so tables/plots are ordered nicely
+tvals = nan(numel(files),1);
+for k = 1:numel(files)
+    tvals(k) = parse_threshold_from_name(files(k).name);
+end
+[~, order] = sort(tvals);
+files = files(order);
+tvals = tvals(order);
+
+% Pre-extract GT boundary maps (logical)
 G = cell(1, numel(GTcell));
 for i = 1:numel(GTcell)
     G{i} = logical(GTcell{i}.Boundaries);
 end
 
-% Store results for plotting
-xvals = nan(numel(files),1);
-Fvals = nan(numel(files),1);
+% Collect per-threshold summary for this detector+image
+allThresh = nan(numel(files),1);
+allMeanP  = nan(numel(files),1);
+allMeanR  = nan(numel(files),1);
+allF      = nan(numel(files),1);
 
 for k = 1:numel(files)
     fpath = fullfile(files(k).folder, files(k).name);
     E = read_edge_png_as_logical(fpath);
 
-    % compute P/R per GT
+    % Compute P/R per GT
     P = zeros(numel(G),1);
     R = zeros(numel(G),1);
-
     for i = 1:numel(G)
         [P(i), R(i)] = precision_recall(E, G{i});
     end
@@ -57,49 +77,70 @@ for k = 1:numel(files)
     meanR = mean(R);
     F = f_measure(meanP, meanR);
 
-    % save table
-    T = table((1:numel(G))', P, R, 'VariableNames', {'GT','Precision','Recall'});
-    summary = table(meanP, meanR, F, 'VariableNames', {'MeanPrecision','MeanRecall','Fmeasure'});
+    % Store summary arrays
+    allThresh(k) = tvals(k);
+    allMeanP(k)  = meanP;
+    allMeanR(k)  = meanR;
+    allF(k)      = F;
 
+    % Report-friendly combined table:
+    % GT rows + one "OverallMean" row + one "FinalF" row
+    gtIdx = (1:numel(G))';
+    Tgt = table(gtIdx, P, R, 'VariableNames', {'GT','Precision','Recall'});
+
+    % One summary row for overall means (MeanP/MeanR)
+    Tmean = table(NaN, meanP, meanR, 'VariableNames', {'GT','Precision','Recall'});
+    % One row to record final scalar F (stored in Precision column; Recall left NaN)
+    Tf = table(NaN, F, NaN, 'VariableNames', {'GT','Precision','Recall'});
+
+    % Add a label column to make the table self-explanatory
+    Label = [repmat("GT", numel(G), 1); "OverallMean(P,R)"; "FinalF(in Precision col)"];
+    T = [Tgt; Tmean; Tf];
+    T = addvars(T, Label, 'Before', 1);
+
+    % Output filename: clean and consistent
     base = erase(files(k).name, '.png');
-    writetable(T, fullfile(outDir, sprintf('%s_%s_PR_byGT.csv', imgName, base)));
-    writetable(summary, fullfile(outDir, sprintf('%s_%s_summary.csv', imgName, base)));
+    tableName = sprintf('%s_%s_%s_PR_table.csv', imgName, detectorName, base);
+    writetable(T, fullfile(outDir, tableName));
 
-    % parse threshold for plotting (best-effort)
-    xvals(k) = parse_threshold_from_name(files(k).name);
-    Fvals(k) = F;
-
-    fprintf('%s | %s | meanP=%.4f meanR=%.4f F=%.4f\n', imgName, files(k).name, meanP, meanR, F);
+    fprintf('%s | %s | %s | meanP=%.4f meanR=%.4f F=%.4f\n', ...
+        imgName, detectorName, files(k).name, meanP, meanR, F);
 end
 
-% Plot F vs threshold (only if thresholds parsed)
-valid = ~isnan(xvals);
+% Write one compact summary CSV for this detector+image (all thresholds)
+S = table(allThresh, allMeanP, allMeanR, allF, ...
+    'VariableNames', {'Threshold','MeanPrecision','MeanRecall','Fmeasure'});
+
+summaryCsv = fullfile(outDir, sprintf('%s_%s_threshold_sweep.csv', imgName, detectorName));
+writetable(S, summaryCsv);
+
+% Plot F vs threshold (PDF)
+valid = ~isnan(allThresh);
 if nnz(valid) >= 2
-    [xs, idx] = sort(xvals(valid));
-    Fs = Fvals(valid);
-    Fs = Fs(idx);
+    xs = allThresh(valid);
+    Fs = allF(valid);
 
     fig = figure('Visible','off');
     plot(xs, Fs, 'o-'); grid on;
-    xlabel('Threshold'); ylabel('F-measure');
-    title(sprintf('%s: F-measure vs Threshold (%s)', imgName, pattern));
-    
-    outPdf = fullfile(outDir, sprintf('%s_%s_Fcurve.pdf', imgName, sanitize(pattern)));
+    xlabel('Threshold');
+    ylabel('F-measure');
+    title(sprintf('%s - %s: F-measure vs Threshold', imgName, detectorName));
 
+    outPdf = fullfile(outDir, sprintf('%s_%s_Fcurve.pdf', imgName, detectorName));
     try
-        exportgraphics(fig, outPdf, 'ContentType','vector'); % PDF, very reliable on MATLAB Drive
+        exportgraphics(fig, outPdf, 'ContentType','vector');
     catch ME
         warning('Plot save failed for %s (%s). Continuing without plot.', outPdf, ME.message);
     end
     close(fig);
 
-
-
-    % best
+    % Best threshold + best F
     [bestF, bi] = max(Fs);
     bestT = xs(bi);
-    fid = fopen(fullfile(outDir, sprintf('%s_%s_best.txt', imgName, sanitize(pattern))), 'w');
-    fprintf(fid, 'Best F = %.6f at threshold = %.6f\n', bestF, bestT);
+
+    bestTxt = fullfile(outDir, sprintf('%s_%s_best.txt', imgName, detectorName));
+    fid = fopen(bestTxt, 'w');
+    fprintf(fid, 'Image: %s\nDetector: %s\nBest F = %.6f at Threshold = %.6f\n', imgName, detectorName, bestF, bestT);
     fclose(fid);
 end
 end
@@ -110,15 +151,15 @@ if ndims(I) == 3
     I = rgb2gray(I);
 end
 
-% Normalize to [0,1] for safety
 I = double(I);
-if max(I(:)) > 1, I = I / 255.0; end
+if max(I(:)) > 1
+    I = I / 255.0;
+end
 
-% Convert to binary: anything not "background" is edge.
-% If your maps are already binary, this will behave.
-BW = I < 0.5; % assume dark edges initially
+% Start by assuming dark edges on light background
+BW = I < 0.5;
 
-% Auto-fix polarity: edges should be minority
+% Auto-fix polarity: edges should usually be fewer than non-edges
 if nnz(BW) > numel(BW)/2
     BW = ~BW;
 end
@@ -127,7 +168,6 @@ E = logical(BW);
 end
 
 function [P, R] = precision_recall(E, G)
-% E and G are logical same size
 if ~isequal(size(E), size(G))
     error('Size mismatch: E is %dx%d, G is %dx%d', size(E,1), size(E,2), size(G,1), size(G,2));
 end
@@ -136,19 +176,32 @@ TP = nnz(E & G);
 FP = nnz(E & ~G);
 FN = nnz(~E & G);
 
-if (TP + FP) == 0, P = 0; else, P = TP / (TP + FP); end
-if (TP + FN) == 0, R = 0; else, R = TP / (TP + FN); end
+if (TP + FP) == 0
+    P = 0;
+else
+    P = TP / (TP + FP);
+end
+
+if (TP + FN) == 0
+    R = 0;
+else
+    R = TP / (TP + FN);
+end
 end
 
 function F = f_measure(P, R)
-if (P + R) == 0, F = 0; else, F = 2*P*R/(P+R); end
+if (P + R) == 0
+    F = 0;
+else
+    F = 2*P*R/(P+R);
+end
 end
 
 function t = parse_threshold_from_name(name)
-% best-effort parsing for your three styles:
-% Bird_Edge_10pct.png -> 0.10
-% Bird_SE_bin_T0.050.png -> 0.050
-% Bird_Canny_L0.05_H0.15.png -> use H (0.15)
+% Parses threshold for plotting/sweep CSV:
+%   *_10pct.png              -> 0.10
+%   *_T0.050.png             -> 0.050
+%   *_L0.05_H0.15.png        -> 0.15 (uses High threshold)
 
 t = nan;
 
@@ -169,8 +222,4 @@ if ~isempty(m)
     t = str2double(m{1});
     return;
 end
-end
-
-function s = sanitize(pattern)
-s = regexprep(pattern, '[^a-zA-Z0-9]+', '_');
 end
